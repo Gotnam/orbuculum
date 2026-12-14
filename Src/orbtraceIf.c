@@ -8,6 +8,7 @@
 
 #include <string.h>
 #include <stdlib.h>
+#include <unistd.h>
 #include <assert.h>
 #include <ctype.h>
 #include <stdio.h>
@@ -43,6 +44,18 @@ static const struct OrbtraceInterfaceType _validDevices[DEVICE_NUM_DEVICES] =
 /* Commands for Power Endpoint */
 #define RQ_SET_ENABLE  (1)
 #define RQ_SET_VOLTAGE (2)
+#define RQ_SET_ADC     (3)
+#define RQ_GET_ADC     (4)
+
+/* Power ADC: four channels (voltage then current for VTRef, then for VTPwr). A channel's setting */
+/* is ADC_SINGLE for one reading, which RQ_GET_ADC stalls for until it has been taken.            */
+#define RQ_DIR_IN         (0x80)
+#define ADC_CHANNELS      (4)
+#define ADC_SINGLE        (1<<15)
+#define ADC_UV_PER_COUNT  (3000)                /* Voltage channels; +/-6.144V full scale */
+#define ADC_UA_PER_COUNT  (125)                 /* Current channels; +/-0.256V across 1R */
+#define ADC_TIMEOUT_MS    (500)
+#define CTRL_TIMEOUT_MS   (1000)
 
 /* Maximum descriptor length from USB specification */
 #define MAX_USB_DESC_LEN (256)
@@ -190,51 +203,60 @@ uint16_t _getInterface( struct OrbtraceIf *o, char intType, int *nameIndex )
     return iface;
 }
 // ====================================================================================================
-static bool _doInterfaceControlTransfer( struct OrbtraceIf *o, uint8_t interface, uint16_t request, uint16_t value, uint8_t indexUpperHalf, uint8_t dlen, void *data )
+static int _doInterfaceControlTransferDir( struct OrbtraceIf *o, uint8_t direction, uint8_t interface, uint16_t request, uint16_t value,
+        uint8_t indexUpperHalf, uint8_t dlen, void *data, unsigned int timeout )
+
+/* Vendor request to an interface in either direction. Returns the libusb result (length transferred, or negative error) */
 
 {
     if ( !o->handle )
     {
-        return false;
+        return LIBUSB_ERROR_NO_DEVICE;
     }
 
     if ( interface == ( uint8_t )NO_INTERFACE )
     {
-        return false;
+        return LIBUSB_ERROR_NOT_FOUND;
     }
 
 #ifdef WIN32
 
     if ( libusb_claim_interface( o->handle,  interface ) != 0 )
     {
-        return false;
+        return LIBUSB_ERROR_ACCESS;
     }
 
 #endif
 
-    bool isOk = libusb_control_transfer(
-                            o->handle,
-                            RQ_CLASS | RQ_INTERFACE,
-                            request,
-                            value,
-                            ( indexUpperHalf << 8 ) | interface,
-                            data,
-                            dlen,
-                            0
-                ) >= 0;
+    int result = libusb_control_transfer(
+                         o->handle,
+                         direction | RQ_CLASS | RQ_INTERFACE,
+                         request,
+                         value,
+                         ( indexUpperHalf << 8 ) | interface,
+                         data,
+                         dlen,
+                         timeout
+                 );
 
 #ifdef WIN32
 
     if ( libusb_release_interface( o->handle,  interface ) != 0 )
     {
-        return false;
+        return LIBUSB_ERROR_ACCESS;
     }
 
 #endif
 
-    return isOk;
+    return result;
 }
 
+// ====================================================================================================
+static bool _doInterfaceControlTransfer( struct OrbtraceIf *o, uint8_t interface, uint16_t request, uint16_t value, uint8_t indexUpperHalf, uint8_t dlen, void *data )
+
+{
+    return _doInterfaceControlTransferDir( o, 0, interface, request, value, indexUpperHalf, dlen, data, 0 ) >= 0;
+}
 // ====================================================================================================
 // ====================================================================================================
 // ====================================================================================================
@@ -787,6 +809,86 @@ bool OrbtraceIfSetVoltageEn( struct OrbtraceIf *o, enum Channel ch, bool isOn )
                        0,
                        NULL
            );
+}
+// ====================================================================================================
+static bool _readADC( struct OrbtraceIf *o, int adcChannel, int *counts )
+
+/* Take a single reading of one ADC channel. Any repeated readings the probe was making are stopped. */
+
+{
+    uint8_t interface = OrbtraceIfGetPowerIF( o, OrbtraceIfGetActiveDevnum( o ) );
+    uint8_t settings[ADC_CHANNELS * 2] = {0};
+    uint8_t reading[2];
+
+    /* Settings are 16 bit little endian, one per channel */
+    settings[adcChannel * 2 + 1] = ADC_SINGLE >> 8;
+
+    if ( _doInterfaceControlTransferDir( o, 0, interface, RQ_SET_ADC, 0, 0, sizeof( settings ), settings, CTRL_TIMEOUT_MS ) < 0 )
+    {
+        return false;
+    }
+
+    /* The request stalls until the reading has been taken */
+    for ( int waited = 0; waited <= ADC_TIMEOUT_MS; waited++ )
+    {
+        int r = _doInterfaceControlTransferDir( o, RQ_DIR_IN, interface, RQ_GET_ADC, adcChannel, 0, sizeof( reading ), reading, CTRL_TIMEOUT_MS );
+
+        if ( r == sizeof( reading ) )
+        {
+            /* Top two bits are the channel, the rest is a 14 bit signed reading */
+            int word = reading[0] | ( reading[1] << 8 );
+
+            if ( ( word >> 14 ) != adcChannel )
+            {
+                return false;
+            }
+
+            word &= 0x3fff;
+            *counts = ( word & 0x2000 ) ? word - 0x4000 : word;
+            return true;
+        }
+
+        if ( r != LIBUSB_ERROR_PIPE )
+        {
+            return false;
+        }
+
+        usleep( 1000 );
+    }
+
+    return false;
+}
+// ====================================================================================================
+bool OrbtraceIfGetVoltage( struct OrbtraceIf *o, enum Channel ch, int *mv )
+
+/* Measure the voltage on a power channel, in mV. False if it can't be measured (old gw etc) */
+
+{
+    int counts;
+
+    if ( ( ch >= CH_MAX ) || ( !_readADC( o, ch * 2, &counts ) ) )
+    {
+        return false;
+    }
+
+    *mv = ( counts * ADC_UV_PER_COUNT ) / 1000;
+    return true;
+}
+// ====================================================================================================
+bool OrbtraceIfGetCurrent( struct OrbtraceIf *o, enum Channel ch, int *ua )
+
+/* Measure the current drawn from a power channel, in uA. False if it can't be measured (old gw etc) */
+
+{
+    int counts;
+
+    if ( ( ch >= CH_MAX ) || ( !_readADC( o, ch * 2 + 1, &counts ) ) )
+    {
+        return false;
+    }
+
+    *ua = counts * ADC_UA_PER_COUNT;
+    return true;
 }
 // ====================================================================================================
 void OrbtraceIfCloseDevice( struct OrbtraceIf *o )

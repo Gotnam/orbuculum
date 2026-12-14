@@ -23,6 +23,8 @@
 #define MIN(a,b) (((a)<(b))?(a):(b))
 #define MAX(a,b) (((a)>(b))?(a):(b))
 
+#define POWER_SETTLE_US (50000)     /* Time between changing a power rail and measuring it */
+
 /* Record for options, either defaults or from command line */
 struct Options
 {
@@ -53,7 +55,7 @@ enum Actions { ACTION_BRIGHTNESS, ACTION_ENCHANGE_VTREF, ACTION_ENCHANGE_VTPWR, 
                ACTION_LOCKDEVICE, ACTION_SETNICK, ACTION_VCHANGE_VTREF, ACTION_VCHANGE_VTPWR, ACTION_SN,
                ACTION_UNLOCK, ACTION_WRITE_PARAMS, ACTION_READ_PARAMS, ACTION_RESET_PARAMS, ACTION_SET_TRACE,
                ACTION_SERIAL_SPEED,
-               ACTION_ENCHANGE_ALL
+               ACTION_ENCHANGE_ALL, ACTION_QUERY_VTREF, ACTION_QUERY_VTPWR
              };
 
 struct RunTime
@@ -148,6 +150,7 @@ static void _printHelp( const char *const progName )
                      "                                              M for Manchester SWO+TPIU, U=UART SWO+TPIU" EOL );
     genericsFPrintf( stderr, "       -n, --serial-number: <Serial> any part of serial number to differentiate specific OrbTrace device" EOL );
     genericsFPrintf( stderr, "       -p, --voltage:       <Ch>,<Voltage> Set voltage in V, Ch is vtref or vtpwr" EOL );
+    genericsFPrintf( stderr, "       -q, --query:         <Ch> Read voltage and current. Ch is vtref, vtpwr or all" EOL );
     genericsFPrintf( stderr, "       -v, --verbose:       <level> Verbose mode 0(errors)..3(debug)" EOL );
     genericsFPrintf( stderr, "       -V, --version:       Print version and exit" EOL );
 
@@ -156,8 +159,6 @@ static void _printHelp( const char *const progName )
     //    genericsFPrintf( stderr, "      *-j: Format output in JSON" EOL );
     //    genericsFPrintf( stderr, "      *-L: Lock device (prevent further changes)" EOL );
     //    genericsFPrintf( stderr, "      *-N: <Nick> Specify nickname for adaptor (8 chars max)" EOL );
-    //    genericsFPrintf( stderr, "      *-q: Query all data from connected device" EOL );
-    //    genericsFPrintf( stderr, "      *-Q: Query specified data from connected device (pPrR VPwr/IPwr/VRef/IRef)" EOL );
     //    genericsFPrintf( stderr, "      *-U: Unlock device (allow changes, default state)" EOL );
     //    genericsFPrintf( stderr, "      *-w: Write parameters specified on command line to NVRAM" EOL );
     //    genericsFPrintf( stderr, "      *-W: Reset all NVRAM parameters to default values" EOL );
@@ -181,6 +182,7 @@ static struct option _longOptions[] =
     {"trace-format", required_argument, NULL, 'T'},
     {"serial-number", required_argument, NULL, 'n'},
     {"voltage", required_argument, NULL, 'p'},
+    {"query", required_argument, NULL, 'q'},
     {"verbose", required_argument, NULL, 'v'},
     {"version", no_argument, NULL, 'V'},
     {NULL, no_argument, NULL, 0}
@@ -218,7 +220,7 @@ static int _processOptions( struct RunTime *r, int argc, char *argv[]  )
     bool action;
     char *a;
 
-    while ( ( c = getopt_long ( argc, argv, "a:e:hlp:Mn:T:v:V", _longOptions, &optionIndex ) ) != -1 )
+    while ( ( c = getopt_long ( argc, argv, "a:e:hlp:Mn:q:T:v:V", _longOptions, &optionIndex ) ) != -1 )
         switch ( c )
         {
             // ------------------------------------
@@ -390,6 +392,28 @@ static int _processOptions( struct RunTime *r, int argc, char *argv[]  )
                 return false;
 
             // ------------------------------------
+            case 'q': /* Read voltage and current */
+                channel = OrbtraceIfNameToChannel( optarg );
+
+                if ( ( channel == CH_VTREF ) || ( channel == CH_ALL ) )
+                {
+                    _set_action( r, ACTION_QUERY_VTREF );
+                }
+
+                if ( ( channel == CH_VTPWR ) || ( channel == CH_ALL ) )
+                {
+                    _set_action( r, ACTION_QUERY_VTPWR );
+                }
+
+                if ( ( channel == CH_NONE ) || ( strchr( optarg, ',' ) ) )
+                {
+                    genericsReport( V_ERROR, "Badly formatted query" EOL );
+                    return false;
+                }
+
+                break;
+
+            // ------------------------------------
 
             case 'n': /* Set serial number */
                 r->options->sn = optarg;
@@ -505,7 +529,22 @@ static void _doExit( void )
 }
 
 // ====================================================================================================
+static int _queryChannel( struct RunTime *r, enum Channel ch, const char *name )
 
+/* Report the measured voltage and current of a power channel */
+
+{
+    int mv, ua;
+
+    if ( ( !OrbtraceIfGetVoltage( r->dev, ch, &mv ) ) || ( !OrbtraceIfGetCurrent( r->dev, ch, &ua ) ) )
+    {
+        genericsReport( V_ERROR, "Reading %s failed" EOL, name );
+        return -1;
+    }
+
+    genericsFPrintf( stdout, "%s: %.2fV %.3fmA %.3fmW" EOL, name, (mv+5) / 1000.0, ua / 1000.0, mv*ua / 1000000.0 );
+    return 0;
+}
 // ====================================================================================================
 static int _performActions( struct RunTime *r )
 
@@ -513,6 +552,9 @@ static int _performActions( struct RunTime *r )
 
 {
     int retVal = 0;
+    bool powerChanged = _tst_action( r, ACTION_VCHANGE_VTREF ) || _tst_action( r, ACTION_VCHANGE_VTPWR ) ||
+                        _tst_action( r, ACTION_ENCHANGE_VTREF ) || _tst_action( r, ACTION_ENCHANGE_VTPWR ) ||
+                        _tst_action( r, ACTION_ENCHANGE_ALL );
 
     /* Beware, there is a logic to the order of actions...think before you change them or insert new ones */
     // -----------------------------------------------------------------------------------
@@ -602,6 +644,26 @@ static int _performActions( struct RunTime *r )
         {
             genericsReport( V_ERROR, "Changing VTPwr state failed" EOL );
             retVal |= -1;
+        }
+    }
+
+    // -----------------------------------------------------------------------------------
+    if ( _tst_action( r, ACTION_QUERY_VTREF ) || _tst_action( r, ACTION_QUERY_VTPWR ) )
+    {
+        if ( powerChanged )
+        {
+            /* Let the rails settle before they are measured */
+            usleep( POWER_SETTLE_US );
+        }
+
+        if ( _tcl_action( r, ACTION_QUERY_VTREF ) )
+        {
+            retVal |= _queryChannel( r, CH_VTREF, "VTRef" );
+        }
+
+        if ( _tcl_action( r, ACTION_QUERY_VTPWR ) )
+        {
+            retVal |= _queryChannel( r, CH_VTPWR, "VTPwr" );
         }
     }
 

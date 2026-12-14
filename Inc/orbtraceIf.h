@@ -165,6 +165,8 @@ bool OrbtraceIfSetSWOBaudrate( struct OrbtraceIf *o, uint32_t speed );
 
 bool OrbtraceIfVoltage( struct OrbtraceIf *o, enum Channel ch, int voltage );
 bool OrbtraceIfSetVoltageEn( struct OrbtraceIf *o, enum Channel ch, bool isOn );
+bool OrbtraceIfGetVoltage( struct OrbtraceIf *o, enum Channel ch, int *mv );
+bool OrbtraceIfGetCurrent( struct OrbtraceIf *o, enum Channel ch, int *ua );
 
 /* Data transfer specifics */
 bool OrbtraceIfSetupTransfers( struct OrbtraceIf *o, bool hiresTime, struct dataBlock *d, int numBlocks, libusb_transfer_cb_fn callback );

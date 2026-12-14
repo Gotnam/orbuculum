@@ -1,4 +1,5 @@
 Version 2.3.0 In progress
+* Add facility to orbtrace to read the voltage and current of vtref and vtpwr
 * Improve 8 to 24 bit colour mapping in orblcd
 * Modify orblcd to receive shorter messages than word-length (if appropriate)
 * Extend from-target timestamping to 1/10th microsecond resolution with rounding
